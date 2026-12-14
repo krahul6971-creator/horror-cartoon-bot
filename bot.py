@@ -2,6 +2,7 @@ import os
 import re
 import time
 import json
+import random
 import asyncio
 import threading
 import subprocess
@@ -16,16 +17,26 @@ from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, Con
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+RENDER_URL = os.environ.get("RENDER_EXTERNAL_URL", "")
 
 app = Flask(__name__)
 
 @app.route("/")
 def home():
-    return "All-Style AI Video Story Bot with Live Progress is Live 24/7!"
+    return "All-Style AI Video Story Bot is Live 24/7!"
 
 def run_web():
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
+
+def keep_alive():
+    while True:
+        time.sleep(600)
+        if RENDER_URL:
+            try:
+                requests.get(RENDER_URL, timeout=10)
+            except Exception:
+                pass
 
 VOICE_TYPES = {
     "narrator": ("hi-IN-MadhurNeural", "-4%", "-2Hz"),
@@ -61,18 +72,31 @@ async def generate_tts(text, voice_type, out_path):
 
 def generate_styled_image(art_style, scene_visual, out_path):
     full_prompt = (
-        f"{art_style}, highly expressive characters, consistent character design, "
-        f"cinematic composition and lighting, high quality, {scene_visual}"
+        f"{art_style}, expressive characters, cinematic lighting, high quality, {scene_visual}"
     )
     encoded = urllib.parse.quote(full_prompt)
-    url = f"https://image.pollinations.ai/prompt/{encoded}?width=1280&height=720&nologo=true&model=flux"
-    r = requests.get(url, timeout=90)
-    with open(out_path, "wb") as f:
-        f.write(r.content)
+    seed = random.randint(1, 999999)
+    urls = [
+        f"https://image.pollinations.ai/prompt/{encoded}?width=1280&height=720&nologo=true&seed={seed}&model=flux",
+        f"https://image.pollinations.ai/prompt/{encoded}?width=1280&height=720&nologo=true&seed={seed+1}&model=turbo"
+    ]
+    for u in urls:
+        try:
+            r = requests.get(u, timeout=35)
+            if r.status_code == 200 and len(r.content) > 5000:
+                with open(out_path, "wb") as f:
+                    f.write(r.content)
+                return
+        except Exception:
+            continue
+    subprocess.run([
+        "ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=0x1a1a2e:s=1280x720:d=1",
+        "-frames:v", "1", out_path
+    ], check=True)
 
 def create_script(user_story_input, target_minutes):
     client = genai.Client(api_key=GEMINI_API_KEY)
-    num_scenes = max(6, int(target_minutes * 7))
+    num_scenes = max(5, int(target_minutes * 6))
     words_per_scene = 22
     prompt = f"""
     User ne yeh video story request di hai:
@@ -81,16 +105,16 @@ def create_script(user_story_input, target_minutes):
     Nirdesh (Instructions):
     1. User ne jo bhi visual style manga hai (jaise Studio Ghibli cozy anime art, 2D Indian horror cartoon, realistic Indian TV serial / Bollywood movie drama, 3D Pixar animation, ya koi aur style), use pehchano. Agar style nahi likha hai toh kahani ke mood ke hisaab se best visual style chuno.
     2. User ne jo bhi character names diye hain, WAHI EXACT character names use karo. Agar naam nahi diye hain toh natural Indian names rakh lo.
-    3. Kahani ka genre (horror, cozy slice-of-life, emotional family drama, thriller, romance, ya comedy) bilkul user ke prompt jaisa rakho.
+    3. Kahani ka genre bilkul user ke prompt jaisa rakho.
     4. Kahani ki total lambai lagbhag {target_minutes} minute honi chahiye. Iske liye bilkul {num_scenes} scenes likho, aur har scene ka dialogue lagbhag {words_per_scene} se 28 Hindi shabdon ka rakho.
 
     Sirf valid JSON object return karo jisme 2 keys hon:
-    - "art_style": English mein ek detailed visual style prompt jo har scene par lagega (jaise "Studio Ghibli cozy hand-painted anime style, warm golden lighting, peaceful lush scenery" ya "2D Indian horror cartoon animation style, dark eerie atmosphere, bold outlines" ya "Realistic cinematic Bollywood TV serial drama still, 35mm lens, dramatic emotional lighting")
+    - "art_style": English mein ek detailed visual style prompt jo har scene par lagega
     - "scenes": {num_scenes} objects ki list, har scene mein:
       * "character": bolne wale character ka exact naam (ya "Narrator")
-      * "voice_type": inmein se koi ek chuno: narrator / male_young / male_deep / male_old / female_young / female_ghost / female_old
+      * "voice_type": narrator / male_young / male_deep / male_old / female_young / female_ghost / female_old
       * "dialogue": Hindi mein natural samvad (Devanagari script mein, lagbhag {words_per_scene} words)
-      * "visual": English mein detailed scene description (character appearance, clothing, action, facial expression, and setting — style repeat mat karo, sirf scene likho)
+      * "visual": English mein detailed scene description (character appearance, action, expression, setting)
       * "motion": zoom_in / zoom_out / pan_left / pan_right
     """
     resp = client.models.generate_content(
@@ -154,11 +178,11 @@ def build_video(script_data, job_dir, chat_id, status_msg_id):
     results = []
     done = 0
 
-    with ThreadPoolExecutor(max_workers=3) as executor:
+    with ThreadPoolExecutor(max_workers=2) as executor:
         for res in executor.map(process_single_scene, tasks):
             results.append(res)
             done += 1
-            rem_secs = max(10, (total - done) * 6)
+            rem_secs = max(10, (total - done) * 8)
             update_status(
                 chat_id, status_msg_id,
                 f"🎨 Step 2/4: Scenes aur awaaz ban rahi hai ({done}/{total} taiyar)...\n"
@@ -187,7 +211,7 @@ def build_video(script_data, job_dir, chat_id, status_msg_id):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Namaste! Main All-Style AI Video Story Bot hoon.\n"
+        "Namaste! Main All-Style AI Video Story Bot hoon (24/7 Active).\n"
         "Aap kisi bhi style, kitne bhi minute aur apne character names ke saath kahani banwa sakte hain!\n\n"
         "Udaharan:\n"
         "• 2 minute ki kahani Ghibli cozy art style mein: Aarav aur Meera ki pahadon wali sham\n"
@@ -239,8 +263,8 @@ async def handle_story(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
+    threading.Thread(target=keep_alive, daemon=True).start()
     tg_app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
     tg_app.add_handler(CommandHandler("start", start))
     tg_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_story))
     tg_app.run_polling()
-    
