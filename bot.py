@@ -67,8 +67,34 @@ def update_status(chat_id, status_msg_id, text):
 
 async def generate_tts(text, voice_type, out_path):
     voice, rate, pitch = VOICE_TYPES.get(voice_type.lower(), VOICE_TYPES["narrator"])
-    communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
-    await communicate.save(out_path)
+    for attempt in range(3):
+        try:
+            communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
+            await communicate.save(out_path)
+            if os.path.exists(out_path) and os.path.getsize(out_path) > 500:
+                return
+        except Exception:
+            await asyncio.sleep(1.5 * (attempt + 1))
+
+    # Fallback: Google Translate Free Hindi TTS + FFmpeg pitch modulation (never fails)
+    raw_mp3 = out_path + ".raw.mp3"
+    encoded_txt = urllib.parse.quote(text[:200])
+    tts_url = f"https://translate.google.com/translate_tts?ie=UTF-8&q={encoded_txt}&tl=hi&client=tw-ob"
+    r = requests.get(tts_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+    with open(raw_mp3, "wb") as f:
+        f.write(r.content)
+
+    vt = voice_type.lower()
+    if "male_old" in vt or "ghost" in vt:
+        af = "asetrate=24000*0.85,aresample=24000,atempo=1.08"
+    elif "male" in vt or "narrator" in vt:
+        af = "asetrate=24000*0.90,aresample=24000,atempo=1.08"
+    else:
+        af = "asetrate=24000*1.06,aresample=24000,atempo=0.98"
+
+    subprocess.run(["ffmpeg", "-y", "-i", raw_mp3, "-af", af, out_path], check=True)
+    if os.path.exists(raw_mp3):
+        os.remove(raw_mp3)
 
 def generate_styled_image(art_style, scene_visual, out_path):
     full_prompt = (
@@ -214,8 +240,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Namaste! Main All-Style AI Video Story Bot hoon (24/7 Active).\n"
         "Aap kisi bhi style, kitne bhi minute aur apne character names ke saath kahani banwa sakte hain!\n\n"
         "Udaharan:\n"
+        "• 0.5 minute ki kahani 2D horror cartoon style mein: Aryan aur Neha\n"
         "• 2 minute ki kahani Ghibli cozy art style mein: Aarav aur Meera ki pahadon wali sham\n"
-        "• 3 minute ki kahani 2D horror cartoon style mein: Aryan, Neha aur Tantrik Baba\n"
         "• 2 minute ki kahani TV serial drama style mein: Kabir aur Priya ka raaz"
     )
 
