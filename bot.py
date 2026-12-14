@@ -1,9 +1,11 @@
 import os
+import re
 import json
 import asyncio
 import threading
 import subprocess
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 import requests
 import edge_tts
 from flask import Flask
@@ -18,14 +20,14 @@ app = Flask(__name__)
 
 @app.route("/")
 def home():
-    return "2D Dynamic Horror Cartoon Bot is Live 24/7!"
+    return "All-Style AI Video Story Bot is Live 24/7!"
 
 def run_web():
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
 
 VOICE_TYPES = {
-    "narrator": ("hi-IN-MadhurNeural", "-5%", "-3Hz"),
+    "narrator": ("hi-IN-MadhurNeural", "-4%", "-2Hz"),
     "male_young": ("hi-IN-MadhurNeural", "+3%", "+3Hz"),
     "male_deep": ("hi-IN-MadhurNeural", "-2%", "-4Hz"),
     "male_old": ("hi-IN-MadhurNeural", "-12%", "-8Hz"),
@@ -34,15 +36,22 @@ VOICE_TYPES = {
     "female_old": ("hi-IN-SwaraNeural", "-12%", "-7Hz")
 }
 
+def extract_minutes(text):
+    match = re.search(r'(\d+(?:\.\d+)?)\s*(?:min|minute|minutes|मिनट)', text.lower())
+    if match:
+        mins = float(match.group(1))
+        return max(0.5, min(mins, 10.0))
+    return 1.0
+
 async def generate_tts(text, voice_type, out_path):
     voice, rate, pitch = VOICE_TYPES.get(voice_type.lower(), VOICE_TYPES["narrator"])
     communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
     await communicate.save(out_path)
 
-def generate_cartoon_image(prompt, out_path):
+def generate_styled_image(art_style, scene_visual, out_path):
     full_prompt = (
-        f"2D Indian horror cartoon animation style like Autodraft AI, dark eerie atmosphere, "
-        f"expressive animated characters with bold outlines, dynamic pose and lip movement, cinematic lighting, {prompt}"
+        f"{art_style}, highly expressive characters, consistent character design, "
+        f"cinematic composition and lighting, high quality, {scene_visual}"
     )
     encoded = urllib.parse.quote(full_prompt)
     url = f"https://image.pollinations.ai/prompt/{encoded}?width=1280&height=720&nologo=true&model=flux"
@@ -50,19 +59,28 @@ def generate_cartoon_image(prompt, out_path):
     with open(out_path, "wb") as f:
         f.write(r.content)
 
-def create_script(user_story_input):
+def create_script(user_story_input, target_minutes):
     client = genai.Client(api_key=GEMINI_API_KEY)
+    num_scenes = max(6, int(target_minutes * 7))
+    words_per_scene = 22
     prompt = f"""
-    User ne yeh story idea / prompt diya hai:
+    User ne yeh video story request di hai:
     "{user_story_input}"
 
-    Ismein user ne jo bhi character names diye hain, WAHI EXACT character names use karke ek darawni aur suspenseful Hindi 2D cartoon horror kahani likho. Agar user ne naam nahi diye hain toh khud Indian names rakh lo.
-    Sirf valid JSON list return karo (8 se 10 scenes), har scene mein yeh keys honi chahiye:
-    - "character": bolne wale character ka exact naam (ya "Narrator")
-    - "voice_type": inmein se koi ek chuno character ki age aur gender ke hisaab se: narrator / male_young / male_deep / male_old / female_young / female_ghost / female_old
-    - "dialogue": Hindi mein natural aur darawna samvad (Devanagari script mein)
-    - "visual": English mein detailed 2D cartoon scene description (character appearance, clothing, action, facial expression, and dark background)
-    - "motion": zoom_in / zoom_out / pan_left / pan_right
+    Nirdesh (Instructions):
+    1. User ne jo bhi visual style manga hai (jaise Studio Ghibli cozy anime art, 2D Indian horror cartoon, realistic Indian TV serial / Bollywood movie drama, 3D Pixar animation, ya koi aur style), use pehchano. Agar style nahi likha hai toh kahani ke mood ke hisaab se best visual style chuno.
+    2. User ne jo bhi character names diye hain, WAHI EXACT character names use karo. Agar naam nahi diye hain toh natural Indian names rakh lo.
+    3. Kahani ka genre (horror, cozy slice-of-life, emotional family drama, thriller, romance, ya comedy) bilkul user ke prompt jaisa rakho.
+    4. Kahani ki total lambai lagbhag {target_minutes} minute honi chahiye. Iske liye bilkul {num_scenes} scenes likho, aur har scene ka dialogue lagbhag {words_per_scene} se 28 Hindi shabdon ka rakho.
+
+    Sirf valid JSON object return karo jisme 2 keys hon:
+    - "art_style": English mein ek detailed visual style prompt jo har scene par lagega (jaise "Studio Ghibli cozy hand-painted anime style, warm golden lighting, peaceful lush scenery" ya "2D Indian horror cartoon animation style, dark eerie atmosphere, bold outlines" ya "Realistic cinematic Bollywood TV serial drama still, 35mm lens, dramatic emotional lighting")
+    - "scenes": {num_scenes} objects ki list, har scene mein:
+      * "character": bolne wale character ka exact naam (ya "Narrator")
+      * "voice_type": inmein se koi ek chuno: narrator / male_young / male_deep / male_old / female_young / female_ghost / female_old
+      * "dialogue": Hindi mein natural samvad (Devanagari script mein, lagbhag {words_per_scene} words)
+      * "visual": English mein detailed scene description (character appearance, clothing, action, facial expression, and setting — style repeat mat karo, sirf scene likho)
+      * "motion": zoom_in / zoom_out / pan_left / pan_right
     """
     resp = client.models.generate_content(
         model="gemini-3.5-flash-lite",
@@ -75,51 +93,67 @@ def create_script(user_story_input):
             raw = raw[4:]
     return json.loads(raw.strip())
 
-def build_video(scenes, job_dir):
-    os.makedirs(job_dir, exist_ok=True)
-    clip_files = []
+def process_single_scene(args):
+    idx, sc, art_style, job_dir = args
+    img_path = os.path.join(job_dir, f"img_{idx}.jpg")
+    aud_path = os.path.join(job_dir, f"aud_{idx}.mp3")
+    vid_path = os.path.join(job_dir, f"clip_{idx}.mp4")
+
+    generate_styled_image(art_style, sc["visual"], img_path)
+
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
+    loop.run_until_complete(generate_tts(sc["dialogue"], sc.get("voice_type", "narrator"), aud_path))
+    loop.close()
 
-    for idx, sc in enumerate(scenes):
-        img_path = os.path.join(job_dir, f"img_{idx}.jpg")
-        aud_path = os.path.join(job_dir, f"aud_{idx}.mp3")
-        vid_path = os.path.join(job_dir, f"clip_{idx}.mp4")
+    probe = subprocess.check_output([
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", aud_path
+    ]).decode().strip()
+    dur = max(float(probe) + 0.3, 2.5)
+    frames = int(dur * 24)
 
-        generate_cartoon_image(sc["visual"], img_path)
-        loop.run_until_complete(generate_tts(sc["dialogue"], sc.get("voice_type", "narrator"), aud_path))
+    motion = sc.get("motion", "zoom_in")
+    if motion == "zoom_out":
+        zp = f"zoompan=z='if(lte(zoom,1.0),1.15,max(1.001,zoom-0.0012))':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1280x720"
+    elif motion == "pan_left":
+        zp = f"zoompan=z=1.12:d={frames}:x='if(lte(on,1),iw*0.1,max(0,x-1.2))':y='ih/2-(ih/zoom/2)':s=1280x720"
+    elif motion == "pan_right":
+        zp = f"zoompan=z=1.12:d={frames}:x='min(iw*0.1,x+1.2)':y='ih/2-(ih/zoom/2)':s=1280x720"
+    else:
+        zp = f"zoompan=z='min(zoom+0.0012,1.18)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1280x720"
 
-        probe = subprocess.check_output([
-            "ffprobe", "-v", "error", "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1", aud_path
-        ]).decode().strip()
-        dur = max(float(probe) + 0.4, 2.5)
-        frames = int(dur * 25)
+    subprocess.run([
+        "ffmpeg", "-y", "-loop", "1", "-i", img_path, "-i", aud_path,
+        "-vf", f"scale=1440:810,{zp},format=yuv420p",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-r", "24",
+        "-c:a", "aac", "-b:a", "128k", "-shortest", vid_path
+    ], check=True)
 
-        motion = sc.get("motion", "zoom_in")
-        if motion == "zoom_out":
-            zp = f"zoompan=z='if(lte(zoom,1.0),1.15,max(1.001,zoom-0.0012))':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1280x720"
-        elif motion == "pan_left":
-            zp = f"zoompan=z=1.12:d={frames}:x='if(lte(on,1),iw*0.1,max(0,x-1.2))':y='ih/2-(ih/zoom/2)':s=1280x720"
-        elif motion == "pan_right":
-            zp = f"zoompan=z=1.12:d={frames}:x='min(iw*0.1,x+1.2)':y='ih/2-(ih/zoom/2)':s=1280x720"
-        else:
-            zp = f"zoompan=z='min(zoom+0.0012,1.18)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1280x720"
+    os.remove(img_path)
+    os.remove(aud_path)
+    return idx, vid_path
 
-        subprocess.run([
-            "ffmpeg", "-y", "-loop", "1", "-i", img_path, "-i", aud_path,
-            "-vf", f"scale=1600:900,{zp},format=yuv420p",
-            "-c:v", "libx264", "-preset", "veryfast", "-r", "25",
-            "-c:a", "aac", "-b:a", "128k", "-shortest", vid_path
-        ], check=True)
-        clip_files.append(vid_path)
+def build_video(script_data, job_dir):
+    os.makedirs(job_dir, exist_ok=True)
+    art_style = script_data.get("art_style", "2D cinematic animation style")
+    scenes = script_data.get("scenes", [])
+    tasks = [(idx, sc, art_style, job_dir) for idx, sc in enumerate(scenes)]
+    results = []
+
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        for res in executor.map(process_single_scene, tasks):
+            results.append(res)
+
+    results.sort(key=lambda x: x[0])
+    clip_files = [r[1] for r in results]
 
     list_txt = os.path.join(job_dir, "list.txt")
     with open(list_txt, "w") as f:
         for c in clip_files:
             f.write(f"file '{os.path.abspath(c)}'\n")
 
-    final_mp4 = os.path.join(job_dir, "horror_story.mp4")
+    final_mp4 = os.path.join(job_dir, "story_video.mp4")
     subprocess.run([
         "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_txt,
         "-c", "copy", final_mp4
@@ -128,30 +162,38 @@ def build_video(scenes, job_dir):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Namaste! Main 24/7 Live 2D Horror Cartoon Bot hoon.\n"
-        "Aap koi bhi story aur apne pasand ke character names likh kar bhejein!\n"
-        "Udaharan: 'Aryan, Neha aur Tantrik Baba ki bhootiya kothi ki kahani'\n"
-        "Message bhejne ke baad aap phone lock kar sakte hain — video bankar yahan aa jayega!"
+        "Namaste! Main All-Style AI Video Story Bot hoon.\n"
+        "Aap kisi bhi style, kitne bhi minute aur apne character names ke saath kahani banwa sakte hain!\n\n"
+        "Udaharan Commands:\n"
+        "1. Ghibli Cozy Style:\n"
+        "'2 minute ki kahani Ghibli cozy art style mein: Aarav aur Meera ki pahadon wali chai ki dukaan'\n\n"
+        "2. 2D Horror Cartoon:\n"
+        "'3 minute ki kahani 2D horror cartoon style mein: Aryan, Neha aur Tantrik Baba ki bhootiya kothi'\n\n"
+        "3. Film / TV Serial Drama:\n"
+        "'2 minute ki kahani realistic TV serial drama style mein: Kabir aur Priya ke parivar ka emotional raaz'\n\n"
+        "Message bhejne ke baad phone lock kar sakte hain — video bankar yahan aa jayega!"
     )
 
 async def handle_story(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_story = update.message.text.strip()
+    target_mins = extract_minutes(user_story)
     chat_id = update.effective_chat.id
     msg_id = update.message.message_id
+
     await update.message.reply_text(
-        "Aapke bataye character names ke saath 2D horror video banna shuru ho gaya hai!\n"
+        f"Aapke bataye style aur character names ke saath lagbhag {target_mins:g} minute ka video tezi se ban raha hai!\n"
         "Ab aap mobile lock ya Telegram band kar sakte hain. Video taiyar hote hi yahan bhej diya jayega..."
     )
 
     def worker():
+        job_dir = f"/tmp/job_{chat_id}_{msg_id}"
         try:
-            job_dir = f"/tmp/job_{chat_id}_{msg_id}"
-            scenes = create_script(user_story)
-            video_file = build_video(scenes, job_dir)
+            script_data = create_script(user_story, target_mins)
+            video_file = build_video(script_data, job_dir)
             with open(video_file, "rb") as vf:
                 requests.post(
                     f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendVideo",
-                    data={"chat_id": chat_id, "caption": "2D Horror Cartoon Video Taiyar Hai!"},
+                    data={"chat_id": chat_id, "caption": f"{target_mins:g} Minute AI Story Video Taiyar Hai!"},
                     files={"video": vf},
                     timeout=300
                 )
@@ -160,6 +202,8 @@ async def handle_story(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
                 data={"chat_id": chat_id, "text": f"Error aaya: {str(e)}"}
             )
+        finally:
+            subprocess.run(["rm", "-rf", job_dir])
 
     threading.Thread(target=worker, daemon=True).start()
 
