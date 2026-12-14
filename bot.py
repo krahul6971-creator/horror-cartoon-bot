@@ -7,7 +7,6 @@ import asyncio
 import threading
 import subprocess
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor
 import requests
 import edge_tts
 from flask import Flask
@@ -76,7 +75,6 @@ async def generate_tts(text, voice_type, out_path):
         except Exception:
             await asyncio.sleep(1.5 * (attempt + 1))
 
-    # Fallback: Google Translate Free Hindi TTS + FFmpeg pitch modulation (never fails)
     raw_mp3 = out_path + ".raw.mp3"
     encoded_txt = urllib.parse.quote(text[:200])
     tts_url = f"https://translate.google.com/translate_tts?ie=UTF-8&q={encoded_txt}&tl=hi&client=tw-ob"
@@ -97,28 +95,25 @@ async def generate_tts(text, voice_type, out_path):
         os.remove(raw_mp3)
 
 def generate_styled_image(art_style, scene_visual, out_path):
-    full_prompt = (
-        f"{art_style}, expressive characters, cinematic lighting, high quality, {scene_visual}"
-    )
+    full_prompt = f"{art_style}, expressive characters, cinematic lighting, {scene_visual}"
     encoded = urllib.parse.quote(full_prompt)
-    seed = random.randint(1, 999999)
-    urls = [
-        f"https://image.pollinations.ai/prompt/{encoded}?width=1280&height=720&nologo=true&seed={seed}&model=flux",
-        f"https://image.pollinations.ai/prompt/{encoded}?width=1280&height=720&nologo=true&seed={seed+1}&model=turbo"
-    ]
-    for u in urls:
+    short_encoded = urllib.parse.quote(f"{art_style}, {scene_visual[:120]}")
+
+    for attempt in range(4):
+        seed = random.randint(1, 999999)
+        model = "flux" if attempt % 2 == 0 else "turbo"
+        prompt_str = encoded if attempt < 2 else short_encoded
+        url = f"https://image.pollinations.ai/prompt/{prompt_str}?width=1280&height=720&nologo=true&seed={seed}&model={model}"
         try:
-            r = requests.get(u, timeout=35)
-            if r.status_code == 200 and len(r.content) > 5000:
+            r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=45)
+            if r.status_code == 200 and len(r.content) > 8000 and r.content[:4] != b"<htm":
                 with open(out_path, "wb") as f:
                     f.write(r.content)
-                return
+                return True
         except Exception:
-            continue
-    subprocess.run([
-        "ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=0x1a1a2e:s=1280x720:d=1",
-        "-frames:v", "1", out_path
-    ], check=True)
+            pass
+        time.sleep(3 + attempt * 2)
+    return False
 
 def create_script(user_story_input, target_minutes):
     client = genai.Client(api_key=GEMINI_API_KEY)
@@ -154,74 +149,77 @@ def create_script(user_story_input, target_minutes):
             raw = raw[4:]
     return json.loads(raw.strip())
 
-def process_single_scene(args):
-    idx, sc, art_style, job_dir = args
-    img_path = os.path.join(job_dir, f"img_{idx}.jpg")
-    aud_path = os.path.join(job_dir, f"aud_{idx}.mp3")
-    vid_path = os.path.join(job_dir, f"clip_{idx}.mp4")
-
-    generate_styled_image(art_style, sc["visual"], img_path)
-
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    loop.run_until_complete(generate_tts(sc["dialogue"], sc.get("voice_type", "narrator"), aud_path))
-    loop.close()
-
-    probe = subprocess.check_output([
-        "ffprobe", "-v", "error", "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1", aud_path
-    ]).decode().strip()
-    dur = max(float(probe) + 0.3, 2.5)
-    frames = int(dur * 24)
-
-    motion = sc.get("motion", "zoom_in")
-    if motion == "zoom_out":
-        zp = f"zoompan=z='if(lte(zoom,1.0),1.15,max(1.001,zoom-0.0012))':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1280x720"
-    elif motion == "pan_left":
-        zp = f"zoompan=z=1.12:d={frames}:x='if(lte(on,1),iw*0.1,max(0,x-1.2))':y='ih/2-(ih/zoom/2)':s=1280x720"
-    elif motion == "pan_right":
-        zp = f"zoompan=z=1.12:d={frames}:x='min(iw*0.1,x+1.2)':y='ih/2-(ih/zoom/2)':s=1280x720"
-    else:
-        zp = f"zoompan=z='min(zoom+0.0012,1.18)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1280x720"
-
-    subprocess.run([
-        "ffmpeg", "-y", "-loop", "1", "-i", img_path, "-i", aud_path,
-        "-vf", f"scale=1440:810,{zp},format=yuv420p",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-r", "24",
-        "-c:a", "aac", "-b:a", "128k", "-shortest", vid_path
-    ], check=True)
-
-    os.remove(img_path)
-    os.remove(aud_path)
-    return idx, vid_path
-
 def build_video(script_data, job_dir, chat_id, status_msg_id):
     os.makedirs(job_dir, exist_ok=True)
     art_style = script_data.get("art_style", "2D cinematic animation style")
     scenes = script_data.get("scenes", [])
     total = len(scenes)
-    tasks = [(idx, sc, art_style, job_dir) for idx, sc in enumerate(scenes)]
-    results = []
-    done = 0
+    clip_files = []
+    last_good_img = None
 
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        for res in executor.map(process_single_scene, tasks):
-            results.append(res)
-            done += 1
-            rem_secs = max(10, (total - done) * 8)
-            update_status(
-                chat_id, status_msg_id,
-                f"🎨 Step 2/4: Scenes aur awaaz ban rahi hai ({done}/{total} taiyar)...\n"
-                f"⏱️ Lagbhag {rem_secs} second aur lagenge..."
-            )
+    for idx, sc in enumerate(scenes):
+        img_path = os.path.join(job_dir, f"img_{idx}.jpg")
+        aud_path = os.path.join(job_dir, f"aud_{idx}.mp3")
+        vid_path = os.path.join(job_dir, f"clip_{idx}.mp4")
+
+        ok = generate_styled_image(art_style, sc["visual"], img_path)
+        if ok:
+            last_good_img = os.path.join(job_dir, "last_good.jpg")
+            subprocess.run(["cp", img_path, last_good_img], check=True)
+        elif last_good_img and os.path.exists(last_good_img):
+            subprocess.run(["cp", last_good_img, img_path], check=True)
+        else:
+            subprocess.run([
+                "ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=0x1a1a2e:s=1280x720:d=1",
+                "-frames:v", "1", img_path
+            ], check=True)
+
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(generate_tts(sc["dialogue"], sc.get("voice_type", "narrator"), aud_path))
+        loop.close()
+
+        probe = subprocess.check_output([
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", aud_path
+        ]).decode().strip()
+        dur = max(float(probe) + 0.3, 2.5)
+        frames = int(dur * 24)
+
+        motion = sc.get("motion", "zoom_in")
+        if motion == "zoom_out":
+            zp = f"zoompan=z='if(lte(zoom,1.0),1.15,max(1.001,zoom-0.0012))':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1280x720"
+        elif motion == "pan_left":
+            zp = f"zoompan=z=1.12:d={frames}:x='if(lte(on,1),iw*0.1,max(0,x-1.2))':y='ih/2-(ih/zoom/2)':s=1280x720"
+        elif motion == "pan_right":
+            zp = f"zoompan=z=1.12:d={frames}:x='min(iw*0.1,x+1.2)':y='ih/2-(ih/zoom/2)':s=1280x720"
+        else:
+            zp = f"zoompan=z='min(zoom+0.0012,1.18)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1280x720"
+
+        subprocess.run([
+            "ffmpeg", "-y", "-loop", "1", "-i", img_path, "-i", aud_path,
+            "-vf", f"scale=1440:810,{zp},format=yuv420p",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-r", "24",
+            "-c:a", "aac", "-b:a", "128k", "-shortest", vid_path
+        ], check=True)
+
+        os.remove(img_path)
+        os.remove(aud_path)
+        clip_files.append(vid_path)
+
+        done = idx + 1
+        rem_secs = max(10, (total - done) * 10)
+        update_status(
+            chat_id, status_msg_id,
+            f"🎨 Step 2/4: Scenes aur awaaz ban rahi hai ({done}/{total} taiyar)...\n"
+            f"⏱️ Lagbhag {rem_secs} second aur lagenge..."
+        )
+        time.sleep(2)
 
     update_status(
         chat_id, status_msg_id,
         "🎬 Step 3/4: Sabhi scenes ko jod kar final video banaya ja raha hai (~10 sec)..."
     )
-
-    results.sort(key=lambda x: x[0])
-    clip_files = [r[1] for r in results]
 
     list_txt = os.path.join(job_dir, "list.txt")
     with open(list_txt, "w") as f:
@@ -238,11 +236,7 @@ def build_video(script_data, job_dir, chat_id, status_msg_id):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Namaste! Main All-Style AI Video Story Bot hoon (24/7 Active).\n"
-        "Aap kisi bhi style, kitne bhi minute aur apne character names ke saath kahani banwa sakte hain!\n\n"
-        "Udaharan:\n"
-        "• 0.5 minute ki kahani 2D horror cartoon style mein: Aryan aur Neha\n"
-        "• 2 minute ki kahani Ghibli cozy art style mein: Aarav aur Meera ki pahadon wali sham\n"
-        "• 2 minute ki kahani TV serial drama style mein: Kabir aur Priya ka raaz"
+        "Aap kisi bhi style, kitne bhi minute aur apne character names ke saath kahani banwa sakte hain!"
     )
 
 async def handle_story(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -250,7 +244,7 @@ async def handle_story(update: Update, context: ContextTypes.DEFAULT_TYPE):
     target_mins = extract_minutes(user_story)
     chat_id = update.effective_chat.id
     msg_id = update.message.message_id
-    est_time = round(target_mins * 1.5, 1)
+    est_time = round(target_mins * 1.8, 1)
 
     status_msg = await update.message.reply_text(
         f"⏳ Step 1/4: Aapke bataye style mein ~{target_mins:g} minute ki kahani aur dialogues likhe ja rahe hain...\n"
