@@ -1,5 +1,6 @@
 import os
 import re
+import time
 import json
 import asyncio
 import threading
@@ -20,7 +21,7 @@ app = Flask(__name__)
 
 @app.route("/")
 def home():
-    return "All-Style AI Video Story Bot is Live 24/7!"
+    return "All-Style AI Video Story Bot with Live Progress is Live 24/7!"
 
 def run_web():
     port = int(os.environ.get("PORT", 10000))
@@ -42,6 +43,16 @@ def extract_minutes(text):
         mins = float(match.group(1))
         return max(0.5, min(mins, 10.0))
     return 1.0
+
+def update_status(chat_id, status_msg_id, text):
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/editMessageText",
+            data={"chat_id": chat_id, "message_id": status_msg_id, "text": text},
+            timeout=10
+        )
+    except Exception:
+        pass
 
 async def generate_tts(text, voice_type, out_path):
     voice, rate, pitch = VOICE_TYPES.get(voice_type.lower(), VOICE_TYPES["narrator"])
@@ -134,16 +145,30 @@ def process_single_scene(args):
     os.remove(aud_path)
     return idx, vid_path
 
-def build_video(script_data, job_dir):
+def build_video(script_data, job_dir, chat_id, status_msg_id):
     os.makedirs(job_dir, exist_ok=True)
     art_style = script_data.get("art_style", "2D cinematic animation style")
     scenes = script_data.get("scenes", [])
+    total = len(scenes)
     tasks = [(idx, sc, art_style, job_dir) for idx, sc in enumerate(scenes)]
     results = []
+    done = 0
 
     with ThreadPoolExecutor(max_workers=3) as executor:
         for res in executor.map(process_single_scene, tasks):
             results.append(res)
+            done += 1
+            rem_secs = max(10, (total - done) * 6)
+            update_status(
+                chat_id, status_msg_id,
+                f"🎨 Step 2/4: Scenes aur awaaz ban rahi hai ({done}/{total} taiyar)...\n"
+                f"⏱️ Lagbhag {rem_secs} second aur lagenge..."
+            )
+
+    update_status(
+        chat_id, status_msg_id,
+        "🎬 Step 3/4: Sabhi scenes ko jod kar final video banaya ja raha hai (~10 sec)..."
+    )
 
     results.sort(key=lambda x: x[0])
     clip_files = [r[1] for r in results]
@@ -164,14 +189,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Namaste! Main All-Style AI Video Story Bot hoon.\n"
         "Aap kisi bhi style, kitne bhi minute aur apne character names ke saath kahani banwa sakte hain!\n\n"
-        "Udaharan Commands:\n"
-        "1. Ghibli Cozy Style:\n"
-        "'2 minute ki kahani Ghibli cozy art style mein: Aarav aur Meera ki pahadon wali chai ki dukaan'\n\n"
-        "2. 2D Horror Cartoon:\n"
-        "'3 minute ki kahani 2D horror cartoon style mein: Aryan, Neha aur Tantrik Baba ki bhootiya kothi'\n\n"
-        "3. Film / TV Serial Drama:\n"
-        "'2 minute ki kahani realistic TV serial drama style mein: Kabir aur Priya ke parivar ka emotional raaz'\n\n"
-        "Message bhejne ke baad phone lock kar sakte hain — video bankar yahan aa jayega!"
+        "Udaharan:\n"
+        "• 2 minute ki kahani Ghibli cozy art style mein: Aarav aur Meera ki pahadon wali sham\n"
+        "• 3 minute ki kahani 2D horror cartoon style mein: Aryan, Neha aur Tantrik Baba\n"
+        "• 2 minute ki kahani TV serial drama style mein: Kabir aur Priya ka raaz"
     )
 
 async def handle_story(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -179,28 +200,37 @@ async def handle_story(update: Update, context: ContextTypes.DEFAULT_TYPE):
     target_mins = extract_minutes(user_story)
     chat_id = update.effective_chat.id
     msg_id = update.message.message_id
+    est_time = round(target_mins * 1.5, 1)
 
-    await update.message.reply_text(
-        f"Aapke bataye style aur character names ke saath lagbhag {target_mins:g} minute ka video tezi se ban raha hai!\n"
-        "Ab aap mobile lock ya Telegram band kar sakte hain. Video taiyar hote hi yahan bhej diya jayega..."
+    status_msg = await update.message.reply_text(
+        f"⏳ Step 1/4: Aapke bataye style mein ~{target_mins:g} minute ki kahani aur dialogues likhe ja rahe hain...\n"
+        f"⏱️ Kul samay: lagbhag {est_time:g} minute (aap phone lock kar sakte hain)"
     )
+    status_msg_id = status_msg.message_id
 
     def worker():
         job_dir = f"/tmp/job_{chat_id}_{msg_id}"
         try:
             script_data = create_script(user_story, target_mins)
-            video_file = build_video(script_data, job_dir)
+            total_sc = len(script_data.get("scenes", []))
+            update_status(
+                chat_id, status_msg_id,
+                f"🎨 Step 2/4: Kahani taiyar! Ab {total_sc} scenes aur awaaz ban rahi hai (0/{total_sc})..."
+            )
+            video_file = build_video(script_data, job_dir, chat_id, status_msg_id)
+            update_status(chat_id, status_msg_id, "📤 Step 4/4: Video Telegram par bheja ja raha hai...")
             with open(video_file, "rb") as vf:
                 requests.post(
                     f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendVideo",
-                    data={"chat_id": chat_id, "caption": f"{target_mins:g} Minute AI Story Video Taiyar Hai!"},
+                    data={"chat_id": chat_id, "caption": f"✅ {target_mins:g} Minute AI Story Video Taiyar Hai!"},
                     files={"video": vf},
                     timeout=300
                 )
+            update_status(chat_id, status_msg_id, f"✅ Poora hua! {target_mins:g} minute ka video neeche bhej diya gaya hai.")
         except Exception as e:
             requests.post(
                 f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
-                data={"chat_id": chat_id, "text": f"Error aaya: {str(e)}"}
+                data={"chat_id": chat_id, "text": f"❌ Error aaya: {str(e)}"}
             )
         finally:
             subprocess.run(["rm", "-rf", job_dir])
@@ -213,3 +243,4 @@ if __name__ == "__main__":
     tg_app.add_handler(CommandHandler("start", start))
     tg_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_story))
     tg_app.run_polling()
+    
