@@ -65,7 +65,7 @@ def create_script(user_story_input):
     - "motion": zoom_in / zoom_out / pan_left / pan_right
     """
     resp = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=prompt
     )
     raw = resp.text.strip()
